@@ -7,7 +7,8 @@ import unittest
 from types import SimpleNamespace
 
 from astral_party_auto.modkit.audio_bank import (
-    _chunks, _media, _read_object, inspect_wem, replace_bank_bytes,
+    _ENTRY_CUE_ID, _EXIT_CUE_ID, _chunks, _media, _parse_music_segment_timeline,
+    _read_object, inspect_wem, replace_bank_bytes,
 )
 
 
@@ -47,6 +48,68 @@ def make_bank(*, first=None, second=None, version=145, stream_type=0, prefetch=F
     hirc = struct.pack("<I", 2) + b"".join(objects)
     return b"".join(chunk(tag, body) for tag, body in ((b"BKHD", header), (b"DIDX", index),
         (b"DATA", media), (b"HIRC", hirc), (b"STID", b"unknown-chunk-preserve")))
+
+
+def make_music_bank_with_segment(*, first=None, version=145):
+    first = first or wem(frames=48000, rate=48000, size=32, loop=(0, 47999))
+    dur_ms = inspect_wem(first)["duration"] * 1000.0
+    index = struct.pack("<III", 101, 0, len(first))
+    header = struct.pack("<IIII", version, 123, 0, 16) + b"header-preserve"
+    track_id = 1101
+    segment_id = 2101
+    source = struct.pack("<IBIIB", 0x40001, 0, 101, len(first), 0)
+    playlist = struct.pack("<I", 1) + struct.pack("<IIIdddd", 0, 101, 0, 0.0, 0.0, 0.0, dur_ms)
+    track_body = struct.pack("<I", track_id) + b"\0" + struct.pack("<I", 1) + source + playlist + b"\0" * 12
+    track_obj = bytes([11]) + struct.pack("<I", len(track_body)) + track_body
+
+    # Realistic Wwise 145 CAkMusicSegment layout: NodeBaseParams + Children + AkMeterInfo + Stingers + fDuration + Markers
+    meter_info = struct.pack("<ddfBBB", 1000.0, 0.0, 120.0, 4, 4, 0)
+    stingers = struct.pack("<I", 0)
+    markers = (
+        struct.pack("<I", 2)
+        + struct.pack("<Id", _ENTRY_CUE_ID, 0.0) + b"\0"
+        + struct.pack("<Id", _EXIT_CUE_ID, dur_ms) + b"\0"
+    )
+    seg_body = (
+        struct.pack("<I", segment_id)
+        + b"\0" * 38
+        + struct.pack("<II", 1, track_id)
+        + meter_info
+        + stingers
+        + struct.pack("<d", dur_ms)
+        + markers
+    )
+    seg_obj = bytes([10]) + struct.pack("<I", len(seg_body)) + seg_body
+    hirc = struct.pack("<I", 2) + track_obj + seg_obj
+    return b"".join(chunk(tag, body) for tag, body in (
+        (b"BKHD", header), (b"DIDX", index), (b"DATA", first), (b"HIRC", hirc), (b"STID", b"unknown-chunk-preserve")
+    ))
+
+
+def _read_music_timeline(bank: bytes) -> tuple[float, dict]:
+    hirc = dict(_chunks(bank))[b"HIRC"]
+    count = struct.unpack_from("<I", hirc, 0)[0]
+    at = 4
+    src_dur = None
+    seg_info = None
+    track_ids = set()
+    seg_bodies = []
+    for _ in range(count):
+        kind, size = hirc[at], struct.unpack_from("<I", hirc, at + 1)[0]
+        body = hirc[at + 5:at + 5 + size]
+        if kind == 11:
+            track_ids.add(struct.unpack_from("<I", body, 0)[0])
+            num_src = struct.unpack_from("<I", body, 5)[0]
+            pl_pos = 9 + 14 * num_src + 4
+            src_dur = struct.unpack_from("<d", body, pl_pos + 36)[0]
+        elif kind == 10:
+            seg_bodies.append(body)
+        at += 5 + size
+    for body in seg_bodies:
+        seg_info = _parse_music_segment_timeline(body, track_ids)
+        if seg_info:
+            break
+    return src_dur, seg_info
 
 
 def unity_string(value):
@@ -114,12 +177,42 @@ class AudioBankTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     replace_bank_bytes(make_bank(), 101, candidate)
 
-    def test_music_requires_same_sample_count_but_not_same_compressed_size(self):
+    def test_music_allows_different_duration_and_loop_points(self):
         original = make_bank(music=True)
-        with self.assertRaisesRegex(ValueError, "固定时间线"):
-            replace_bank_bytes(original, 101, wem(frames=48001))
-        _, info = replace_bank_bytes(original, 101, wem(size=56))
+        _, info = replace_bank_bytes(original, 101, wem(frames=96000, size=56))
         self.assertTrue(info["editable"])
+        self.assertEqual(info["sample_count"], 96000)
+
+    def test_music_timeline_updates_on_replace_and_restore(self):
+        original = make_music_bank_with_segment(first=wem(frames=48000, size=32, loop=(0, 47999)))
+        # Replace with a longer WEM without smpl loop points
+        longer = wem(frames=120000, size=64)
+        updated, info = replace_bank_bytes(original, 101, longer)
+        self.assertTrue(info["editable"])
+        self.assertAlmostEqual(info["duration"], 2.5, places=6)
+        src_dur, seg = _read_music_timeline(updated)
+        self.assertAlmostEqual(src_dur, 2500.0, places=6)
+        self.assertAlmostEqual(seg["duration"], 2500.0, places=6)
+        exit_cue = next(val for mid, _off, val in seg["markers"] if mid == _EXIT_CUE_ID)
+        self.assertAlmostEqual(exit_cue, 2500.0, places=6)
+
+        # Replace with a shorter WEM
+        shorter = wem(frames=24000, size=28)
+        shrunk, info = replace_bank_bytes(updated, 101, shorter)
+        self.assertTrue(info["editable"])
+        src_dur, seg = _read_music_timeline(shrunk)
+        self.assertAlmostEqual(src_dur, 500.0, places=6)
+        self.assertAlmostEqual(seg["duration"], 500.0, places=6)
+        exit_cue = next(val for mid, _off, val in seg["markers"] if mid == _EXIT_CUE_ID)
+        self.assertAlmostEqual(exit_cue, 500.0, places=6)
+
+        # Restore original WEM
+        restored, _ = replace_bank_bytes(shrunk, 101, wem(frames=48000, size=32, loop=(0, 47999)))
+        src_dur, seg = _read_music_timeline(restored)
+        self.assertAlmostEqual(src_dur, 1000.0, places=6)
+        self.assertAlmostEqual(seg["duration"], 1000.0, places=6)
+        exit_cue = next(val for mid, _off, val in seg["markers"] if mid == _EXIT_CUE_ID)
+        self.assertAlmostEqual(exit_cue, 1000.0, places=6)
 
     def test_preserves_channel_layout_loop_points_and_cues(self):
         for candidate in (wem(layout=0x4102), wem(loop=(0, 47999)), wem(cue=b"mark")):
