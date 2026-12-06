@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import gc
+import math
 import os
 import struct
 import tempfile
@@ -17,6 +18,8 @@ import UnityPy
 
 MAX_MEDIA_BYTES = 128 * 1024 * 1024
 SUPPORTED_BANK_VERSION = 145
+_ENTRY_CUE_ID = 0x0298DF12
+_EXIT_CUE_ID = 0x5BBBD648
 _CODECS = {1: "PCM", 2: "ADPCM", 0x11: "IMA ADPCM", 0xFFFF: "Wwise Vorbis", 0x3041: "Wwise Opus", 0x3039: "Wwise Opus"}
 
 
@@ -331,8 +334,138 @@ def extract_bank_media(bundle_path, bank_name: str | int, media_id: int) -> byte
     return data[entry["offset"]:entry["offset"] + entry["size"]]
 
 
+def _parse_music_segment_timeline(body: bytes, track_ids: set[int]) -> dict | None:
+    """Locate fDuration and Entry/Exit cue markers in a Wwise 145 CAkMusicSegment."""
+    for track_id in track_ids:
+        needle = struct.pack("<I", track_id)
+        search_from = 4
+        while True:
+            child_pos = body.find(needle, search_from)
+            if child_pos == -1:
+                break
+            search_from = child_pos + 1
+            max_index = min(64, (child_pos - 4) // 4)
+            for idx in range(max_index + 1):
+                num_pos = child_pos - 4 - 4 * idx
+                if num_pos < 4:
+                    break
+                num_childs = _uint(body, num_pos)
+                if not (idx < num_childs <= 256):
+                    continue
+                after_children = num_pos + 4 + 4 * num_childs
+                stingers_pos = after_children + 23  # AkMeterInfo (8 + 8 + 4 + 1 + 1 + 1)
+                if stingers_pos + 4 > len(body):
+                    continue
+                num_stingers = _uint(body, stingers_pos)
+                if num_stingers > 256:
+                    continue
+                dur_pos = stingers_pos + 4 + 24 * num_stingers
+                if dur_pos + 12 > len(body):
+                    continue
+                f_duration = struct.unpack_from("<d", body, dur_pos)[0]
+                num_markers = _uint(body, dur_pos + 8)
+                if not (math.isfinite(f_duration) and f_duration > 0 and num_markers <= 256):
+                    continue
+                marker_pos = dur_pos + 12
+                markers = []
+                valid = True
+                for _ in range(num_markers):
+                    if marker_pos + 13 > len(body):
+                        valid = False
+                        break
+                    marker_id = _uint(body, marker_pos)
+                    marker_val = struct.unpack_from("<d", body, marker_pos + 4)[0]
+                    if not math.isfinite(marker_val):
+                        valid = False
+                        break
+                    nul = body.find(b"\0", marker_pos + 12)
+                    if nul == -1:
+                        valid = False
+                        break
+                    markers.append((marker_id, marker_pos + 4, marker_val))
+                    marker_pos = nul + 1
+                if valid and marker_pos == len(body):
+                    children = list(struct.unpack_from(f"<{num_childs}I", body, num_pos + 4))
+                    return {"dur_pos": dur_pos, "duration": f_duration, "children": children, "markers": markers}
+    return None
+
+
+def _sync_music_timeline(rebuilt_hirc: bytearray, media_id: int,
+                         old_duration_ms: float | None, new_duration_ms: float | None) -> None:
+    """Update Wwise 145 CAkMusicTrack playlist fSrcDuration and parent CAkMusicSegment timeline."""
+    if not new_duration_ms or not math.isfinite(new_duration_ms) or new_duration_ms <= 0:
+        return
+    if len(rebuilt_hirc) < 4:
+        return
+    count = _uint(rebuilt_hirc, 0)
+    at = 4
+    modified_tracks: dict[int, float] = {}
+    segments: list[tuple[int, int]] = []
+    for _ in range(count):
+        if at + 5 > len(rebuilt_hirc):
+            break
+        kind, size = rebuilt_hirc[at], _uint(rebuilt_hirc, at + 1)
+        start, end = at + 5, at + 5 + size
+        if size < 4 or end > len(rebuilt_hirc):
+            break
+        if kind == 11 and size >= 9:
+            track_id = _uint(rebuilt_hirc, start)
+            source_count = _uint(rebuilt_hirc, start + 5)
+            pl_start = start + 9 + 14 * source_count
+            if pl_start + 4 <= end:
+                num_pl = _uint(rebuilt_hirc, pl_start)
+                if num_pl <= 10000 and pl_start + 4 + 44 * num_pl <= end:
+                    for index in range(num_pl):
+                        item_off = pl_start + 4 + 44 * index
+                        if _uint(rebuilt_hirc, item_off + 4) != media_id:
+                            continue
+                        _play_at, begin_trim, end_trim, src_dur = struct.unpack_from("<dddd", rebuilt_hirc, item_off + 12)
+                        if not (math.isfinite(src_dur) and src_dur > 0):
+                            continue
+                        struct.pack_into("<d", rebuilt_hirc, item_off + 36, new_duration_ms)
+                        if math.isfinite(begin_trim) and begin_trim >= new_duration_ms:
+                            begin_trim = 0.0
+                            struct.pack_into("<d", rebuilt_hirc, item_off + 20, 0.0)
+                        if math.isfinite(end_trim) and end_trim < 0 and new_duration_ms + end_trim <= max(0.0, begin_trim):
+                            struct.pack_into("<d", rebuilt_hirc, item_off + 28, 0.0)
+                        modified_tracks[track_id] = src_dur
+        elif kind == 10:
+            segments.append((start, end))
+        at = end
+    if not modified_tracks:
+        return
+    track_id_set = set(modified_tracks)
+    for start, end in segments:
+        parsed = _parse_music_segment_timeline(bytes(rebuilt_hirc[start:end]), track_id_set)
+        if parsed is None:
+            continue
+        matched_old = next((modified_tracks[cid] for cid in parsed["children"] if cid in modified_tracks), old_duration_ms)
+        old_seg_dur = parsed["duration"]
+        if len(parsed["children"]) == 1:
+            if matched_old and abs(old_seg_dur - matched_old) <= 50.0:
+                new_seg_dur = new_duration_ms
+            elif matched_old:
+                new_seg_dur = max(1.0, old_seg_dur + (new_duration_ms - matched_old))
+            else:
+                new_seg_dur = new_duration_ms
+        else:
+            if matched_old and abs(old_seg_dur - matched_old) <= 50.0:
+                new_seg_dur = new_duration_ms
+            elif new_duration_ms > old_seg_dur:
+                new_seg_dur = new_duration_ms
+            else:
+                new_seg_dur = old_seg_dur
+        struct.pack_into("<d", rebuilt_hirc, start + parsed["dur_pos"], new_seg_dur)
+        for marker_id, marker_rel, marker_val in parsed["markers"]:
+            if marker_id == _EXIT_CUE_ID:
+                if abs(marker_val - old_seg_dur) <= 50.0 or marker_val > new_seg_dur:
+                    struct.pack_into("<d", rebuilt_hirc, start + marker_rel, new_seg_dur)
+            elif marker_id == _ENTRY_CUE_ID and marker_val >= new_seg_dur:
+                struct.pack_into("<d", rebuilt_hirc, start + marker_rel, 0.0)
+
+
 def replace_bank_bytes(bank: bytes, media_id: int, replacement: bytes, *, expected_sha256: str | None = None) -> tuple[bytes, dict]:
-    """Rebuild DIDX/DATA and update only verified source-size fields in HIRC."""
+    """Rebuild DIDX/DATA and update verified source-size and music-timeline fields in HIRC."""
     media, chunks, sources = _media(bank)
     entry = next((m for m in media if m["media_id"] == int(media_id)), None)
     if entry is None:
@@ -349,12 +482,10 @@ def replace_bank_bytes(bank: bytes, media_id: int, replacement: bytes, *, expect
             raise ValueError(f"替换音频的{label}不一致：原版 {entry[key]}，导入 {candidate[key]}。")
     if candidate["channel_config"] != entry["channel_config"]:
         raise ValueError("替换音频的声道布局与原版不同，请使用相同的 Wwise 声道配置。")
-    if candidate["loop_points"] != entry["loop_points"]:
+    if not entry["music_track"] and candidate["loop_points"] != entry["loop_points"]:
         raise ValueError("替换音频的循环点与原版不同，请保留相同的循环起止位置和次数。")
     if candidate["cue_signature"] != entry["cue_signature"]:
         raise ValueError("替换音频的 cue 标记与原版不同，请保留原有播放标记。")
-    if entry["music_track"] and candidate["sample_count"] != entry["sample_count"]:
-        raise ValueError(f"音乐轨道使用固定时间线，请导入同长度 WEM：原版 {entry['duration']:.6f} 秒，导入 {candidate['duration']:.6f} 秒。")
     parts = dict(chunks)
     alignment = _uint(parts[b"BKHD"], 12)
     if alignment not in (1, 2, 4, 8, 16, 32, 64, 128, 256):
@@ -370,6 +501,13 @@ def replace_bank_bytes(bank: bytes, media_id: int, replacement: bytes, *, expect
     rebuilt_hirc = bytearray(parts[b"HIRC"])
     for reference in sources[int(media_id)]:
         struct.pack_into("<I", rebuilt_hirc, reference["size_offset"], len(replacement))
+    if entry["music_track"] and candidate["sample_count"] != entry["sample_count"]:
+        _sync_music_timeline(
+            rebuilt_hirc,
+            int(media_id),
+            entry["duration"] * 1000.0 if entry["duration"] else None,
+            candidate["duration"] * 1000.0 if candidate["duration"] else None,
+        )
     changed = {b"DIDX": bytes(rebuilt_index), b"DATA": bytes(rebuilt_data), b"HIRC": bytes(rebuilt_hirc)}
     payload = b"".join(tag + struct.pack("<I", len(changed.get(tag, content))) + changed.get(tag, content)
                        for tag, content in chunks)

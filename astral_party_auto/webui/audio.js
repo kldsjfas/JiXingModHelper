@@ -55,7 +55,7 @@
     else if (selected) {
       const format = [selected.codec || "Wwise Vorbis", selected.sample_rate ? `${selected.sample_rate} Hz` : "", selected.channels ? `${selected.channels} 声道` : ""].filter(Boolean).join(" / ");
       hint = `${EDIT_HINT} 当前目标：${format}，替换文件需保持相同编码、采样率和声道。`;
-      if (selected.music_track) hint += ` 这是音乐轨，还需与原曲采样帧数完全一致${Number(selected.duration) > 0 ? `（约 ${Number(selected.duration).toFixed(2)} 秒）` : ""}。`;
+      if (selected.music_track) hint += " 这是音乐轨，支持导入不同时长的 WEM，程序会自动同步音乐时间线。";
     }
     message("audio-edit-hint", hint);
   }
