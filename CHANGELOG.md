@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.8 - 2026-12-08
+
+- 适配游戏 3.3.0 更新：将新增的集卡活动卡牌（`UT_CardCollect_*`、`UT_Item_CardCollect_*`）、异画卡面图标（`UT_Item_AltArt_*`）和动态手牌 Spine 贴图（`SpineHandCard_*`）归入「手牌 / 技能卡」分类，同时归类新增的 `UT_PlayerUnlock_*`、`UT_CharacterTrial_*`，不再落入默认折叠的「其它」。
+- 优化多目录 `catalog_*.json` 选择逻辑：当客户端目录与用户目录同时存在热更目录文件时，统一按最新时间戳与版本选取，避免旧目录遮蔽游戏更新后的新卡牌资源。
+- 动态卡面识别前缀补齐 `UT_AltArt_CardFront`。
+
 ## 1.4.7 - 2026-12-06
 
 - 音频工作台解除音乐轨固定时长与 `smpl` 循环点一致的硬性限制：支持导入不同时长的兼容 WEM，自动同步 Wwise 145 HIRC 中 `CAkMusicTrack` 的 `fSrcDuration` 以及所属 `CAkMusicSegment` 的总时长与 Exit Cue（还原原版时同步还原）。

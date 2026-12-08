@@ -30,7 +30,10 @@ ASSET_TYPE_LABEL = {tid: label for tid, label in ASSET_TYPES}
 # (id, 中文名, 说明, 前缀元组) — 自上而下优先 startswith；仅贴图用
 CATEGORY_RULES: list[tuple[str, str, str, tuple[str, ...]]] = [
     # —— 卡牌 / 角色 ——
-    ("hand_card", "手牌 / 技能卡", "对局打出的卡与异画卡面", ("UT_HandCard", "UT_IAltArt", "UT_AltArt_CardFront")),
+    ("hand_card", "手牌 / 技能卡", "对局打出的卡、异画卡面与集卡活动卡牌", (
+        "UT_HandCard", "UT_IAltArt", "UT_Item_AltArt", "UT_AltArt_CardFront",
+        "SpineHandCard", "UT_CardCollect", "UT_Item_CardCollect",
+    )),
     ("hero_card", "角色卡面", "角色展示卡 / 细卡 / 局内卡面", ("UT_Hero_Card", "UT_Hero_ThinCard", "UT_Hero_InGameCard", "UT_CardFront")),
     ("hero_bust", "角色半身像", "大图半身与剧情角色图", ("UT_Hero_Bust", "UT_Hero_Story", "UT_Summon_")),
     ("standing", "立绘小图", "立绘列表中的预览小图", ("UT_Item_StandingPainting",)),
@@ -56,9 +59,9 @@ CATEGORY_RULES: list[tuple[str, str, str, tuple[str, ...]]] = [
     ("kill_effect", "击败特效图标", "击败特效的展示图", ("UT_KillVfx_",)),
     ("bg", "主页背景条", "账号横幅背景", ("UT_Item_AccountBackground", "UT_AccountBackground", "UT_Item_KV", "UT_StoreBG")),
     ("avatar", "头像 / 玩家照", "头像框与照片", ("UT_AccountHeadShot", "UT_Item_PlayerPhoto")),
-    ("achieve", "成就图标", "成就与结算", ("UT_Achieve",)),
+    ("achieve", "成就图标", "成就与结算", ("UT_Achieve", "UT_PlayerUnlock_")),
     ("gacha", "扭蛋 / 主题", "扭蛋主题与皮肤系列展示图", ("UT_GachaTheme_", "UT_SkinGroup")),
-    ("battlepass", "战令 / 活动", "战令与活动相关图片", ("UT_BattlePass_", "UT_Activity_", "UT_Item_Activity")),
+    ("battlepass", "战令 / 活动", "战令与活动相关图片", ("UT_BattlePass_", "UT_Activity_", "UT_Item_Activity", "UT_CharacterTrial_")),
     ("store", "商店 / 兑换 / 充值", "商品、兑换与充值展示图", ("UT_Exchange_", "UT_Recharge_", "UT_ProductRecommendation_", "UT_Store_", "UT_SkinSell_")),
     ("promotion", "活动宣传 / 横幅", "联动活动、公告与宣传图", ("UT_Banner_", "UT_Collaboration_", "UT_Acquisition_", "UT_NGO_", "UT_MGWT_", "UT_Survey_")),
     ("item", "道具 / 礼物 / 宝箱", "其它道具", (
