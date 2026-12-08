@@ -343,18 +343,23 @@ def _normalize_bundle_dirs(directories: BundleDirectories) -> tuple[Path, ...]:
     return tuple(unique)
 
 
+def _catalog_version_key(name: str) -> tuple[int, ...]:
+    stem = Path(name).stem
+    if stem.startswith("catalog_"):
+        parts = stem[len("catalog_"):].split(".")
+        if parts and all(part.isdigit() for part in parts):
+            return tuple(int(part) for part in parts)
+    return ()
+
+
 def _active_names_for_dirs(directories: tuple[Path, ...]) -> set[str] | None:
     candidates = []
-    for directory in directories:
+    for index, directory in enumerate(directories):
         catalog_path = _latest_catalog_path(directory)
         if catalog_path is None:
             continue
-        try:
-            mtime = catalog_path.stat().st_mtime_ns
-        except OSError:
-            continue
-        candidates.append((mtime, catalog_path.name, directory))
-    for _mtime, _name, directory in sorted(candidates, reverse=True):
+        candidates.append((_catalog_version_key(catalog_path.name), -index, directory))
+    for _version, _neg_index, directory in sorted(candidates, reverse=True):
         active_names = _active_catalog_bundle_names(directory)
         if active_names is not None:
             return active_names
