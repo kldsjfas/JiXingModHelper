@@ -150,7 +150,7 @@ def _base_settings_problem(settings_path: Path, catalog_path: Path, kind: str) -
 def find_catalog_source(aa_dirs: tuple[Path, ...], executable: str | Path | None = None,
                         *, purpose: str = "资源") -> VisualCatalogSource:
     """按当前安装身份查元数据，资源目录是否存在不影响 catalog 定位。"""
-    from .bundles import _latest_catalog_path, unity_catalog_roots_for_exe
+    from .bundles import _catalog_version_key, _latest_catalog_path, unity_catalog_roots_for_exe
 
     directories = tuple(Path(directory) for directory in aa_dirs)
     roots: list[Path] = []
@@ -177,17 +177,13 @@ def find_catalog_source(aa_dirs: tuple[Path, ...], executable: str | Path | None
     base_roots = list(dict.fromkeys(path.resolve() for path in base_roots))
     checked = [str(root / "catalog_*.json") for root in roots]
     checked.extend(str(root / "catalog.json") for root in roots)
-    hot_candidates: list[tuple[int, str, Path]] = []
-    for root in roots:
+    hot_candidates: list[tuple[tuple[int, ...], int, Path]] = []
+    for index, root in enumerate(roots):
         candidate = _latest_catalog_path(root / "AssetBundles")
         if candidate is None and (root / "catalog.json").is_file():
             candidate = root / "catalog.json"
         if candidate is not None:
-            try:
-                mtime = candidate.stat().st_mtime_ns
-            except OSError:
-                mtime = 0
-            hot_candidates.append((mtime, candidate.name, candidate))
+            hot_candidates.append((_catalog_version_key(candidate.name), -index, candidate))
     if hot_candidates:
         newest = max(hot_candidates, key=lambda item: (item[0], item[1]))[2]
         return VisualCatalogSource(newest.resolve(), "hot_json", tuple(checked))
