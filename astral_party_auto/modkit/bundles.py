@@ -344,7 +344,17 @@ def _normalize_bundle_dirs(directories: BundleDirectories) -> tuple[Path, ...]:
 
 
 def _active_names_for_dirs(directories: tuple[Path, ...]) -> set[str] | None:
+    candidates = []
     for directory in directories:
+        catalog_path = _latest_catalog_path(directory)
+        if catalog_path is None:
+            continue
+        try:
+            mtime = catalog_path.stat().st_mtime_ns
+        except OSError:
+            continue
+        candidates.append((mtime, catalog_path.name, directory))
+    for _mtime, _name, directory in sorted(candidates, reverse=True):
         active_names = _active_catalog_bundle_names(directory)
         if active_names is not None:
             return active_names

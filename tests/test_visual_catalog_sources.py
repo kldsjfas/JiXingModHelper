@@ -86,6 +86,13 @@ class VisualCatalogSourceTests(unittest.TestCase):
         hot = self.write_catalog(self.user_metadata / "catalog_3.3.0.json")
         self.assertEqual(self.source().path, hot.resolve())
 
+    def test_newest_hot_catalog_wins_across_client_and_user_roots(self):
+        older = self.write_catalog(self.client_metadata / "catalog_3.2.0.json")
+        newer = self.write_catalog(self.user_metadata / "catalog_3.3.0.json")
+        os.utime(older, (1_700_000_000, 1_700_000_000))
+        os.utime(newer, (1_800_000_000, 1_800_000_000))
+        self.assertEqual(self.source().path, newer.resolve())
+
     def test_invalid_hot_catalog_does_not_fall_back_to_valid_base(self):
         hot = self.user_metadata / "catalog_3.json"
         hot.write_bytes(b"not JSON")

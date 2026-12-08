@@ -35,6 +35,12 @@ class ResourceCategoryTests(unittest.TestCase):
     def test_current_catalog_texture_names_have_specific_categories(self):
         samples = {
             "UT_AltArt_CardFront_00001": "hand_card",
+            "UT_Item_AltArt_13021002": "hand_card",
+            "SpineHandCard_13021002": "hand_card",
+            "UT_CardCollect_001": "hand_card",
+            "UT_Item_CardCollect_001": "hand_card",
+            "UT_PlayerUnlock_1001": "achieve",
+            "UT_CharacterTrial_1001": "battlepass",
             "Story_Monster_Card_1026_Cry": "monster",
             "UT_Hero_Story_123_02": "hero_bust",
             "UT_Destiny_40001": "destiny",

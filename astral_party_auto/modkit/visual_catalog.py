@@ -177,12 +177,20 @@ def find_catalog_source(aa_dirs: tuple[Path, ...], executable: str | Path | None
     base_roots = list(dict.fromkeys(path.resolve() for path in base_roots))
     checked = [str(root / "catalog_*.json") for root in roots]
     checked.extend(str(root / "catalog.json") for root in roots)
+    hot_candidates: list[tuple[int, str, Path]] = []
     for root in roots:
         candidate = _latest_catalog_path(root / "AssetBundles")
         if candidate is None and (root / "catalog.json").is_file():
             candidate = root / "catalog.json"
         if candidate is not None:
-            return VisualCatalogSource(candidate.resolve(), "hot_json", tuple(checked))
+            try:
+                mtime = candidate.stat().st_mtime_ns
+            except OSError:
+                mtime = 0
+            hot_candidates.append((mtime, candidate.name, candidate))
+    if hot_candidates:
+        newest = max(hot_candidates, key=lambda item: (item[0], item[1]))[2]
+        return VisualCatalogSource(newest.resolve(), "hot_json", tuple(checked))
     # 没有客户端身份的旧接口兼容目录内 JSON；生产环境始终按 exe 身份查找。
     if executable is None:
         for directory in directories:

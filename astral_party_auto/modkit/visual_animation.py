@@ -22,7 +22,7 @@ from .visual_catalog import VisualCatalogSource, find_visual_catalog_source
 MAX_ATLAS_EDGE = 4096
 MAX_MOVIE_FRAMES = 120
 _VISUAL_PREFIXES = ("UT_HandCard", "UT_Hero_Card", "UT_Hero_ThinCard", "UT_Hero_InGameCard",
-                    "UT_Monster_Card", "UT_CardFront", "UT_IAltArt")
+                    "UT_Monster_Card", "UT_CardFront", "UT_IAltArt", "UT_AltArt_CardFront")
 
 
 def animation_identity(texture_name: str) -> str:
