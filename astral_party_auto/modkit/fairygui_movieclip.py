@@ -20,7 +20,7 @@ _NULL_STRING = 65533
 _EMPTY_STRING = 65534
 _OWN_PATH = "/JiXingModHelper/Animations/"
 _OWN_ID = re.compile(r"jm[a-zA-Z0-9]{1,48}\Z")
-_MAX_ATLAS_SIZE = 4096
+_MAX_ATLAS_SIZE = 8192
 _MAX_FRAMES = 512
 _MAX_DURATION_MS = 60000
 

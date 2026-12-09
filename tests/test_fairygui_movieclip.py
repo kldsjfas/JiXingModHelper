@@ -174,7 +174,7 @@ class MovieClipWriterTests(unittest.TestCase):
                 append(package_fixture(), item_id=item_id)
 
     def test_rejects_shrunk_or_missing_atlas(self):
-        for changes in ({"atlas_width": 31}, {"atlas_height": 31}, {"atlas_id": "missing"}, {"atlas_width": 4097}):
+        for changes in ({"atlas_width": 31}, {"atlas_height": 31}, {"atlas_id": "missing"}, {"atlas_width": 8193}):
             with self.subTest(changes=changes), self.assertRaises(FairyGUIError):
                 append(package_fixture(), **changes)
 
