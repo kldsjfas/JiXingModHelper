@@ -19,7 +19,8 @@ from .catalog_mods import atomic_bytes
 from .emote_workspace import item_bundle_names
 from .visual_catalog import VisualCatalogSource, find_visual_catalog_source
 
-MAX_ATLAS_EDGE = 4096
+MAX_ATLAS_EDGE = 8192
+MAX_ATLAS_BUNDLE_BYTES = 256 * 1024 * 1024
 MAX_MOVIE_FRAMES = 120
 _VISUAL_PREFIXES = ("UT_HandCard", "UT_Hero_Card", "UT_Hero_ThinCard", "UT_Hero_InGameCard",
                     "UT_Monster_Card", "UT_CardFront", "UT_IAltArt", "UT_AltArt_CardFront")
@@ -53,12 +54,29 @@ def _split_free(free: list[tuple], occupied: tuple) -> list[tuple]:
         for other, candidate in enumerate(result))]
 
 
-def pack_frames(base_size: tuple[int, int], occupied: list[list[int]], frame_size: tuple[int, int], count: int) -> list[list[int]]:
-    """Reserve the entire original atlas; leave a pixel gutter around new frames."""
+def _atlas_tiers(base_size: tuple[int, int], occupied: list[list[int]]) -> list[tuple[int, int]]:
+    limit = MAX_ATLAS_EDGE
+    min_w = max(base_size[0], *(x + w + 1 for x, _y, w, _h in occupied)) if occupied else base_size[0]
+    min_h = max(base_size[1], *(y + h + 1 for _x, y, _w, h in occupied)) if occupied else base_size[1]
+    candidates = [(4096, 4096), (8192, 4096), (4096, 8192), (8192, 8192)] if limit > 4096 else []
+    tiers = [
+        (w, h) for w, h in candidates
+        if w <= limit and h <= limit and w >= min_w and h >= min_h
+    ]
+    if (limit, limit) not in tiers and limit >= min_w and limit >= min_h:
+        tiers.append((limit, limit))
+    return tiers
+
+
+def _pack_into_size(atlas_size: tuple[int, int], base_size: tuple[int, int],
+                    occupied: list[list[int]], frame_size: tuple[int, int], count: int) -> list[list[int]]:
     width, height = frame_size
-    if min(width, height, count) <= 0 or max(*base_size, width, height) > MAX_ATLAS_EDGE:
+    atlas_w, atlas_h = atlas_size
+    if min(width, height, count) <= 0 or base_size[0] > atlas_w or base_size[1] > atlas_h:
         return []
-    free = _split_free([(0, 0, MAX_ATLAS_EDGE, MAX_ATLAS_EDGE)], (0, 0, *base_size))
+    if width + 2 > atlas_w or height + 2 > atlas_h:
+        return []
+    free = _split_free([(0, 0, atlas_w, atlas_h)], (0, 0, *base_size))
     for x, y, w, h in occupied:
         free = _split_free(free, (max(0, x - 1), max(0, y - 1), w + 2, h + 2))
     placed = []
@@ -70,6 +88,36 @@ def pack_frames(base_size: tuple[int, int], occupied: list[list[int]], frame_siz
         placed.append([x + 1, y + 1, width, height])
         free = _split_free(free, (x, y, width + 2, height + 2))
     return placed
+
+
+def _target_atlas_size(base_size: tuple[int, int], current_size: tuple[int, int],
+                       occupied: list[list[int]], placements: list[list[int]]) -> tuple[int, int]:
+    all_rects = [*occupied, *placements]
+    need_w = max(base_size[0], current_size[0], *(x + w + 1 for x, _y, w, _h in all_rects)) if all_rects else max(base_size[0], current_size[0])
+    need_h = max(base_size[1], current_size[1], *(y + h + 1 for _x, y, _w, h in all_rects)) if all_rects else max(base_size[1], current_size[1])
+    for w, h in _atlas_tiers(base_size, all_rects):
+        if w >= need_w and h >= need_h:
+            return (w, h)
+    return (MAX_ATLAS_EDGE, MAX_ATLAS_EDGE)
+
+
+def pack_frames(base_size: tuple[int, int], occupied: list[list[int]], frame_size: tuple[int, int], count: int) -> list[list[int]]:
+    """Reserve the entire original atlas; leave a pixel gutter around new frames.
+
+    Prefers a compact 4096x4096 atlas while space allows, and expands up to
+    MAX_ATLAS_EDGE (8192x8192) on demand when more animations are packed.
+    """
+    width, height = frame_size
+    if min(width, height, count) <= 0 or max(*base_size, width, height) > MAX_ATLAS_EDGE:
+        return []
+    best: list[list[int]] = []
+    for tier in _atlas_tiers(base_size, occupied):
+        placed = _pack_into_size(tier, base_size, occupied, frame_size, count)
+        if len(placed) == count:
+            return placed
+        if len(placed) > len(best):
+            best = placed
+    return best
 
 
 def sample_frames(frames: list, durations: list, count: int) -> tuple[list, list[int]]:
@@ -374,8 +422,8 @@ def write_atlas(source: Path, output: Path, image: Image.Image) -> None:
     data.set_image(image, target_format=4, mipmap_count=1)
     data.save()
     payload = env.file.save(packer="lz4")
-    if len(payload) > 128 * 1024 * 1024:
-        raise ValueError("动态公共图集包超过 128 MB。")
+    if len(payload) > MAX_ATLAS_BUNDLE_BYTES:
+        raise ValueError(f"动态公共图集包超过 {MAX_ATLAS_BUNDLE_BYTES // (1024 * 1024)} MB。")
     restored = UnityPy.load(payload)
     after = _objects(restored)
     if before.keys() != after.keys() or any(before[k] != after[k] for k in before if k != key):
@@ -645,7 +693,8 @@ class VisualAnimationWorkspace:
             canvas_size, frame_rect = card_video_canvas(source_size, size) if video_info is not None else (size, [0, 0, *size])
             frames, durations = sample_frames(frames, durations, len(placements))
             placements = placements[:len(frames)]
-            atlas = images.enter_context(Image.new("RGBA", (MAX_ATLAS_EDGE, MAX_ATLAS_EDGE)))
+            target_atlas_size = _target_atlas_size(context["base_size"], current_atlas.size, occupied, placements)
+            atlas = images.enter_context(Image.new("RGBA", target_atlas_size))
             atlas.paste(current_atlas, (0, 0))
             before_original = current_atlas.crop((0, 0, *context["base_size"])).tobytes()
             if existing:
@@ -660,7 +709,7 @@ class VisualAnimationWorkspace:
             if atlas.crop((0, 0, *context["base_size"])).tobytes() != before_original:
                 raise ValueError("动态帧覆盖了原版界面像素，未保存。")
             raw = append_movieclip(raw, item_id=item_id, atlas_id="atlas0", width=canvas_size[0], height=canvas_size[1],
-                                   frames=records, atlas_width=MAX_ATLAS_EDGE, atlas_height=MAX_ATLAS_EDGE)
+                                   frames=records, atlas_width=target_atlas_size[0], atlas_height=target_atlas_size[1])
             ui_output = folder / context["ui_bundle"]
             atlas_output = folder / context["atlas_bundle"]
             write_descriptor(sources[context["ui_bundle"]], ui_output, raw)

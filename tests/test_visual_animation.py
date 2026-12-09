@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 
-from astral_party_auto.modkit.visual_animation import VisualAnimationWorkspace, _clear_clip_pixels, animation_identity, fit_animation_frames, pack_frames, plan_card_video, sample_frames
+from astral_party_auto.modkit.visual_animation import MAX_ATLAS_EDGE, VisualAnimationWorkspace, _clear_clip_pixels, _target_atlas_size, animation_identity, fit_animation_frames, pack_frames, plan_card_video, sample_frames
 from astral_party_auto.web_app import DesktopApi
 from test_fairygui_movieclip import package_fixture
 
@@ -30,11 +30,22 @@ class AtlasLayoutTests(unittest.TestCase):
             self.assertFalse(overlaps(rect, [0, 0, 1920, 1920]))
             self.assertTrue(all(not overlaps(rect, existing) for existing in reserved))
             self.assertTrue(all(not overlaps(rect, previous) for previous in placed[:index]))
-            self.assertLessEqual(rect[0] + rect[2], 4096)
-            self.assertLessEqual(rect[1] + rect[3], 4096)
+            self.assertLessEqual(rect[0] + rect[2], MAX_ATLAS_EDGE)
+            self.assertLessEqual(rect[1] + rect[3], MAX_ATLAS_EDGE)
 
     def test_large_frame_is_rejected_instead_of_overwriting_official_pixels(self):
-        self.assertEqual(pack_frames((1920, 1920), [], (4096, 4096), 2), [])
+        self.assertEqual(pack_frames((1920, 1920), [], (MAX_ATLAS_EDGE, MAX_ATLAS_EDGE), 2), [])
+
+    def test_atlas_stays_compact_at_4096_and_expands_to_8192_on_demand(self):
+        small = pack_frames((1920, 1920), [], (404, 400), 12)
+        self.assertEqual(len(small), 12)
+        self.assertEqual(_target_atlas_size((1920, 1920), (1920, 1920), [], small), (4096, 4096))
+        # Packing 120 full-size 404x400 frames exceeds 4096x4096 and automatically expands up to 8192x8192.
+        many = pack_frames((1920, 1920), [], (404, 400), 120)
+        self.assertEqual(len(many), 120)
+        expanded = _target_atlas_size((1920, 1920), (4096, 4096), [], many)
+        self.assertGreater(max(expanded), 4096)
+        self.assertLessEqual(max(expanded), MAX_ATLAS_EDGE)
 
     def test_sampling_keeps_total_time_and_preserves_first_frame(self):
         frames = [Image.new("RGBA", (2, 2), (index, 0, 0, 255)) for index in range(10)]
@@ -45,8 +56,8 @@ class AtlasLayoutTests(unittest.TestCase):
 
     def test_large_card_is_scaled_to_fit_without_covering_official_or_other_frames(self):
         reserved = [[1921, 1, 512, 512]]
-        size, placed = fit_animation_frames((1920, 1920), reserved, (8192, 4096), 12)
-        self.assertLess(size[0], 8192)
+        size, placed = fit_animation_frames((1920, 1920), reserved, (16384, 8192), 12)
+        self.assertLess(size[0], 16384)
         self.assertAlmostEqual(size[0] / size[1], 2, delta=0.01)
         self.assertGreaterEqual(len(placed), 2)
         for rect in placed:
@@ -61,7 +72,7 @@ class AtlasLayoutTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "两帧"):
             fit_animation_frames((1920, 1920), [], (404, 400), 1)
         with self.assertRaisesRegex(ValueError, "没有足够空间"):
-            fit_animation_frames((4096, 4096), [], (404, 400), 12)
+            fit_animation_frames((MAX_ATLAS_EDGE, MAX_ATLAS_EDGE), [], (404, 400), 12)
 
     def test_large_video_card_is_planned_before_decode_within_atlas_and_pixel_budget(self):
         for source_size in ((1340, 1692), (3500, 2200)):
@@ -127,7 +138,7 @@ class AtlasLayoutTests(unittest.TestCase):
                 self.assertEqual(len(placements), expected_count)
                 self.assertTrue(all(not overlaps(rect, occupied[0]) for rect in placements))
         with self.assertRaises(ValueError):
-            plan_card_video((4096, 4096), [], (128, 308), 2000,
+            plan_card_video((MAX_ATLAS_EDGE, MAX_ATLAS_EDGE), [], (128, 308), 2000,
                             video_size=(1920, 1080), display_aspect=16 / 9)
 
     def test_video_content_planning_rejects_invalid_source_geometry(self):
@@ -155,7 +166,7 @@ class VideoCanvasTests(unittest.TestCase):
                 self.assertGreaterEqual(top, 0)
                 self.assertLessEqual(left + content_width, width)
                 self.assertLessEqual(top + content_height, height)
-                self.assertLessEqual(max(canvas_size), 4096)
+                self.assertLessEqual(max(canvas_size), MAX_ATLAS_EDGE)
                 self.assertLessEqual(abs(2 * left + content_width - width), 1)
                 self.assertLessEqual(abs(2 * top + content_height - height), 1)
                 self.assertLessEqual(abs(width * reference_size[1] - height * reference_size[0]),
@@ -182,7 +193,7 @@ class VideoCanvasTests(unittest.TestCase):
         for reference, frame in (((0, 308), (512, 288)), ((128, -1), (512, 288)),
                                  ((128, 308), (0, 288)), ((128, 308), (512, -1)),
                                  ((1, 4096), (4096, 1)), ((4096, 1), (1, 4096)),
-                                 ((1, 1), (4097, 1))):
+                                 ((1, 1), (MAX_ATLAS_EDGE + 1, 1))):
             with self.subTest(reference=reference, frame=frame), self.assertRaises(ValueError):
                 card_video_canvas(reference, frame)
         canvas, rect = card_video_canvas((1, 1), (1, 1))
