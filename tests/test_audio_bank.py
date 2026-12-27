@@ -16,7 +16,21 @@ def chunk(tag, data):
     return tag + struct.pack("<I", len(data)) + data
 
 
-def wem(*, frames=48000, rate=48000, channels=2, size=32, codec=0xFFFF, layout=0x3102, loop=None, cue=None):
+def cue_points(count=1, sample_offset=0):
+    body = bytearray(struct.pack("<I", count))
+    for index in range(1, count + 1):
+        body.extend(struct.pack("<II4sIII", index, sample_offset, b"data", 0, 0, sample_offset))
+    return bytes(body)
+
+
+def adtl_label(text=b"Tempo: 110.0", cue_id=1):
+    payload = struct.pack("<I", cue_id) + text + b"\0"
+    if len(payload) % 2:
+        payload += b"\0"
+    return b"adtl" + chunk(b"labl", payload)
+
+
+def wem(*, frames=48000, rate=48000, channels=2, size=32, codec=0xFFFF, layout=0x3102, loop=None, cue=None, list_chunk=None):
     fmt = bytearray(66)
     struct.pack_into("<HHI", fmt, 0, codec, channels, rate)
     struct.pack_into("<H", fmt, 16, 48)
@@ -27,6 +41,8 @@ def wem(*, frames=48000, rate=48000, channels=2, size=32, codec=0xFFFF, layout=0
         body += chunk(b"smpl", b"\0" * 28 + struct.pack("<II", 1, 0) + struct.pack("<IIIIII", 0, 0, loop[0], loop[1], 0, 0))
     if cue is not None:
         body += chunk(b"cue ", cue)
+    if list_chunk is not None:
+        body += chunk(b"LIST", list_chunk)
     body += chunk(b"data", b"a" * size)
     return b"RIFF" + struct.pack("<I", len(body)) + body
 
@@ -50,9 +66,10 @@ def make_bank(*, first=None, second=None, version=145, stream_type=0, prefetch=F
         (b"DATA", media), (b"HIRC", hirc), (b"STID", b"unknown-chunk-preserve")))
 
 
-def make_music_bank_with_segment(*, first=None, version=145):
+def make_music_bank_with_segment(*, first=None, version=145, exit_cue_ms=None):
     first = first or wem(frames=48000, rate=48000, size=32, loop=(0, 47999))
     dur_ms = inspect_wem(first)["duration"] * 1000.0
+    exit_ms = dur_ms if exit_cue_ms is None else exit_cue_ms
     index = struct.pack("<III", 101, 0, len(first))
     header = struct.pack("<IIII", version, 123, 0, 16) + b"header-preserve"
     track_id = 1101
@@ -68,7 +85,7 @@ def make_music_bank_with_segment(*, first=None, version=145):
     markers = (
         struct.pack("<I", 2)
         + struct.pack("<Id", _ENTRY_CUE_ID, 0.0) + b"\0"
-        + struct.pack("<Id", _EXIT_CUE_ID, dur_ms) + b"\0"
+        + struct.pack("<Id", _EXIT_CUE_ID, exit_ms) + b"\0"
     )
     seg_body = (
         struct.pack("<I", segment_id)
@@ -177,11 +194,42 @@ class AudioBankTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     replace_bank_bytes(make_bank(), 101, candidate)
 
-    def test_music_allows_different_duration_and_loop_points(self):
-        original = make_bank(music=True)
-        _, info = replace_bank_bytes(original, 101, wem(frames=96000, size=56))
+    def test_music_allows_different_duration_loop_points_and_cue_markers(self):
+        with_cue = wem(frames=48000, size=32, cue=cue_points(), list_chunk=adtl_label(b"Tempo: 110.0"))
+        # Original music track has a DAW tempo cue marker (like lobby BGM); replacement has none.
+        original = make_bank(first=with_cue, music=True)
+        updated, info = replace_bank_bytes(original, 101, wem(frames=96000, size=56))
         self.assertTrue(info["editable"])
         self.assertEqual(info["sample_count"], 96000)
+        self.assertIsNone(info["cue_signature"])
+        # Original music track has no cue marker; replacement has one (e.g. DAW-exported WAV -> WEM).
+        _, info = replace_bank_bytes(updated, 101, wem(frames=72000, size=48, cue=cue_points(), list_chunk=adtl_label(b"Tempo: 128.0")))
+        self.assertTrue(info["editable"])
+        self.assertEqual(info["sample_count"], 72000)
+        self.assertIsNotNone(info["cue_signature"])
+
+    def test_music_timeline_updates_reverb_tail_exit_cue_on_replace(self):
+        # Mirrors real lobby BGM where Exit Cue precedes fDuration by a post-exit reverb tail.
+        original = make_music_bank_with_segment(
+            first=wem(frames=48000, size=32, cue=cue_points(), list_chunk=adtl_label(b"Tempo: 110.0")),
+            exit_cue_ms=800.0,
+        )
+        # Replace with a longer track without cue chunks
+        updated, info = replace_bank_bytes(original, 101, wem(frames=120000, size=64))
+        self.assertTrue(info["editable"])
+        src_dur, seg = _read_music_timeline(updated)
+        self.assertAlmostEqual(src_dur, 2500.0, places=6)
+        self.assertAlmostEqual(seg["duration"], 2500.0, places=6)
+        exit_cue = next(val for mid, _off, val in seg["markers"] if mid == _EXIT_CUE_ID)
+        self.assertAlmostEqual(exit_cue, 2500.0, places=6)
+
+        # Replace with a duration between original Exit Cue (800 ms) and original fDuration (1000 ms)
+        mid_updated, _ = replace_bank_bytes(original, 101, wem(frames=43200, size=40))
+        src_dur, seg = _read_music_timeline(mid_updated)
+        self.assertAlmostEqual(src_dur, 900.0, places=6)
+        self.assertAlmostEqual(seg["duration"], 900.0, places=6)
+        exit_cue = next(val for mid, _off, val in seg["markers"] if mid == _EXIT_CUE_ID)
+        self.assertAlmostEqual(exit_cue, 900.0, places=6)
 
     def test_music_timeline_updates_on_replace_and_restore(self):
         original = make_music_bank_with_segment(first=wem(frames=48000, size=32, loop=(0, 47999)))
@@ -215,14 +263,28 @@ class AudioBankTests(unittest.TestCase):
         self.assertAlmostEqual(exit_cue, 1000.0, places=6)
 
     def test_preserves_channel_layout_loop_points_and_cues(self):
-        for candidate in (wem(layout=0x4102), wem(loop=(0, 47999)), wem(cue=b"mark")):
+        valid_cue = cue_points()
+        for candidate in (wem(layout=0x4102), wem(loop=(0, 47999)), wem(cue=valid_cue)):
             with self.assertRaises(ValueError):
                 replace_bank_bytes(make_bank(), 101, candidate)
+        with self.assertRaisesRegex(ValueError, "cue 标记"):
+            replace_bank_bytes(make_bank(), 101, wem(cue=valid_cue))
+        with_cue = make_bank(first=wem(cue=valid_cue, list_chunk=adtl_label(b"A")))
+        with self.assertRaisesRegex(ValueError, "cue 标记"):
+            replace_bank_bytes(with_cue, 101, wem())
+        _, info = replace_bank_bytes(with_cue, 101, wem(cue=valid_cue, list_chunk=adtl_label(b"A"), size=60))
+        self.assertTrue(info["editable"])
         original = make_bank(first=wem(loop=(100, 47999)))
         with self.assertRaisesRegex(ValueError, "循环点"):
             replace_bank_bytes(original, 101, wem(loop=(200, 47999)))
         _, info = replace_bank_bytes(original, 101, wem(loop=(100, 47999), size=60))
         self.assertTrue(info["editable"])
+
+    def test_rejects_malformed_cue_chunk(self):
+        for broken_cue in (b"ab", struct.pack("<I", 2) + b"\0" * 24, b"mark"):
+            with self.subTest(broken_cue=broken_cue):
+                with self.assertRaisesRegex(ValueError, "cue 标记"):
+                    inspect_wem(wem(cue=broken_cue))
 
     def test_rejects_loop_outside_audio(self):
         with self.assertRaisesRegex(ValueError, "循环点"):
