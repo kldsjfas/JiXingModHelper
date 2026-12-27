@@ -176,7 +176,13 @@ def inspect_wem(data: bytes) -> dict:
             loop_points.append(point)
     cue_signature = None
     if b"cue " in chunks:
-        cue_signature = hashlib.sha256(chunks[b"cue "] + chunks.get(b"LIST", b"")).hexdigest()
+        cue = chunks[b"cue "]
+        if len(cue) < 4:
+            raise ValueError("WEM cue 标记信息不完整。")
+        count = _uint(cue, 0)
+        if count > 4096 or 4 + 24 * count > len(cue):
+            raise ValueError("WEM cue 标记数量或长度异常。")
+        cue_signature = hashlib.sha256(cue + chunks.get(b"LIST", b"")).hexdigest()
     return {"codec_id": codec, "codec": _CODECS.get(codec, f"Wwise 0x{codec:04x}"),
             "channels": channels, "sample_rate": rate, "size": len(data),
             "duration": duration, "sha256": hashlib.sha256(data).hexdigest(),
@@ -458,7 +464,11 @@ def _sync_music_timeline(rebuilt_hirc: bytearray, media_id: int,
         struct.pack_into("<d", rebuilt_hirc, start + parsed["dur_pos"], new_seg_dur)
         for marker_id, marker_rel, marker_val in parsed["markers"]:
             if marker_id == _EXIT_CUE_ID:
-                if abs(marker_val - old_seg_dur) <= 50.0 or marker_val > new_seg_dur:
+                if (
+                    (len(parsed["children"]) == 1 and new_seg_dur != old_seg_dur)
+                    or abs(marker_val - old_seg_dur) <= 50.0
+                    or marker_val > new_seg_dur
+                ):
                     struct.pack_into("<d", rebuilt_hirc, start + marker_rel, new_seg_dur)
             elif marker_id == _ENTRY_CUE_ID and marker_val >= new_seg_dur:
                 struct.pack_into("<d", rebuilt_hirc, start + marker_rel, 0.0)
@@ -484,7 +494,7 @@ def replace_bank_bytes(bank: bytes, media_id: int, replacement: bytes, *, expect
         raise ValueError("替换音频的声道布局与原版不同，请使用相同的 Wwise 声道配置。")
     if not entry["music_track"] and candidate["loop_points"] != entry["loop_points"]:
         raise ValueError("替换音频的循环点与原版不同，请保留相同的循环起止位置和次数。")
-    if candidate["cue_signature"] != entry["cue_signature"]:
+    if not entry["music_track"] and candidate["cue_signature"] != entry["cue_signature"]:
         raise ValueError("替换音频的 cue 标记与原版不同，请保留原有播放标记。")
     parts = dict(chunks)
     alignment = _uint(parts[b"BKHD"], 12)
